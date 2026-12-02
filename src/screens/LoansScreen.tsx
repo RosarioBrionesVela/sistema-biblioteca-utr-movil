@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Dimensions,
@@ -11,6 +11,7 @@ import {
   RefreshControl,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import { apiFetch } from "../services/api";
@@ -37,11 +38,23 @@ type Prestamo = {
   portada?: string;
 };
 
+type TabPrestamos = "activos" | "historial";
+
 const forzarHttps = (url?: string) =>
   url ? url.trim().replace(/^http:\/\//i, "https://") : "";
 
 const limpiarIsbn = (isbn?: string) =>
   (isbn || "").replace(/[^0-9Xx]/g, "").toUpperCase();
+
+const normalizarTexto = (texto?: string) =>
+  (texto || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+
+const esPrestamoDevuelto = (item: Prestamo) =>
+  (item.estatus || "").trim().toUpperCase().includes("DEVUELT");
 
 const formatearFechaVisual = (fecha?: string) => {
   if (!fecha) return "--";
@@ -195,6 +208,8 @@ function PortadaPrestamo({ item }: { item: Prestamo }) {
 
 export default function LoansScreen({ navigation }: any) {
   const [prestamos, setPrestamos] = useState<Prestamo[]>([]);
+  const [tabActiva, setTabActiva] = useState<TabPrestamos>("activos");
+  const [busqueda, setBusqueda] = useState("");
   const [cargando, setCargando] = useState(true);
   const [refrescando, setRefrescando] = useState(false);
   const [error, setError] = useState("");
@@ -232,9 +247,42 @@ export default function LoansScreen({ navigation }: any) {
     return unsubscribe;
   }, [navigation, cargarPrestamos]);
 
+  const { prestamosActivos, prestamosHistorial } = useMemo(() => {
+    const activos: Prestamo[] = [];
+    const historial: Prestamo[] = [];
+
+    for (const item of prestamos) {
+      if (esPrestamoDevuelto(item)) {
+        historial.push(item);
+      } else {
+        activos.push(item);
+      }
+    }
+
+    return { prestamosActivos: activos, prestamosHistorial: historial };
+  }, [prestamos]);
+
+  const prestamosFiltrados = useMemo(() => {
+    const base = tabActiva === "activos" ? prestamosActivos : prestamosHistorial;
+    const termino = normalizarTexto(busqueda);
+
+    if (!termino) return base;
+
+    return base.filter((item) => {
+      const libro = normalizarTexto(item.libro);
+      const autor = normalizarTexto(item.autor);
+      const isbn = limpiarIsbn(item.isbn).toLowerCase();
+      return (
+        libro.includes(termino) ||
+        autor.includes(termino) ||
+        isbn.includes(termino)
+      );
+    });
+  }, [busqueda, prestamosActivos, prestamosHistorial, tabActiva]);
+
   const obtenerEstiloEstatus = (item: Prestamo) => {
     const raw = (item.estatus || "").trim().toUpperCase();
-    const esDevuelto = raw.includes("DEVUELT");
+    const esDevuelto = esPrestamoDevuelto(item);
     const esVencido = Boolean(item.vencido) && !esDevuelto;
 
     if (esVencido) {
@@ -294,6 +342,42 @@ export default function LoansScreen({ navigation }: any) {
     );
   };
 
+  const renderEmpty = () => {
+    if (busqueda.trim() !== "") {
+      return (
+        <View style={styles.emptyBox}>
+          <Ionicons name="search-outline" size={44} color="#9E7E89" />
+          <Text style={styles.emptyTitle}>Sin resultados</Text>
+          <Text style={styles.emptySubtitle}>
+            No encontramos préstamos que coincidan con &quot;{busqueda.trim()}&quot;.
+          </Text>
+        </View>
+      );
+    }
+
+    if (tabActiva === "activos") {
+      return (
+        <View style={styles.emptyBox}>
+          <Ionicons name="book-outline" size={44} color="#9E7E89" />
+          <Text style={styles.emptyTitle}>No tienes préstamos activos</Text>
+          <Text style={styles.emptySubtitle}>
+            Los libros que tengas prestados sin devolver aparecerán aquí.
+          </Text>
+        </View>
+      );
+    }
+
+    return (
+      <View style={styles.emptyBox}>
+        <Ionicons name="time-outline" size={44} color="#9E7E89" />
+        <Text style={styles.emptyTitle}>Tu historial está vacío</Text>
+        <Text style={styles.emptySubtitle}>
+          Aquí aparecerán los libros que ya hayas devuelto.
+        </Text>
+      </View>
+    );
+  };
+
   return (
     <View
       style={styles.container}
@@ -315,7 +399,7 @@ export default function LoansScreen({ navigation }: any) {
 
       {/* Cabecera centrada igual a Figma */}
       <View style={styles.header}>
-        <Ionicons name="book" size={38} color="#9E0B33" />
+        <Ionicons name="book" size={36} color="#9E0B33" />
         <Text style={styles.headerTitle}>Mis Préstamos</Text>
         <Text style={styles.headerSubtitle}>Controla tus lecturas</Text>
       </View>
@@ -337,34 +421,124 @@ export default function LoansScreen({ navigation }: any) {
           </Pressable>
         </View>
       ) : (
-        <FlatList
-          data={prestamos}
-          keyExtractor={(item, index) =>
-            String(item.loanId ?? `${item.isbn}-${index}`)
-          }
-          renderItem={renderPrestamoCard}
-          contentContainerStyle={styles.listContent}
-          showsVerticalScrollIndicator={false}
-          refreshControl={
-            <RefreshControl
-              refreshing={refrescando}
-              onRefresh={() => cargarPrestamos(true)}
-              colors={["#BD032D"]}
-              tintColor="#BD032D"
-            />
-          }
-          ListEmptyComponent={
-            <View style={styles.emptyBox}>
-              <Ionicons name="book-outline" size={44} color="#9E7E89" />
-              <Text style={styles.emptyTitle}>
-                Aún no tienes préstamos registrados
-              </Text>
-              <Text style={styles.emptySubtitle}>
-                Explora el catálogo para solicitar tu primer libro.
-              </Text>
+        <>
+          {/* Buscador + pestañas editoriales con línea inferior */}
+          <View style={styles.controlsWrapper}>
+            <View style={styles.searchBox}>
+              <Ionicons name="search-outline" size={18} color="#8D6E79" />
+              <TextInput
+                value={busqueda}
+                onChangeText={setBusqueda}
+                placeholder="Buscar por libro, autor o ISBN..."
+                placeholderTextColor="#9A8991"
+                style={styles.searchInput}
+                returnKeyType="search"
+                autoCorrect={false}
+              />
+              {busqueda.length > 0 && (
+                <Pressable onPress={() => setBusqueda("")} hitSlop={8}>
+                  <Ionicons name="close-circle" size={18} color="#9E7E89" />
+                </Pressable>
+              )}
             </View>
-          }
-        />
+
+            <View style={styles.tabsRow}>
+              <Pressable
+                onPress={() => setTabActiva("activos")}
+                style={styles.tabItem}
+              >
+                <Text
+                  style={[
+                    styles.tabLabel,
+                    tabActiva === "activos"
+                      ? styles.tabLabelActive
+                      : styles.tabLabelInactive,
+                  ]}
+                >
+                  Activos
+                </Text>
+                <View
+                  style={[
+                    styles.tabBadge,
+                    tabActiva === "activos"
+                      ? styles.tabBadgeActive
+                      : styles.tabBadgeInactive,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.tabBadgeText,
+                      tabActiva === "activos"
+                        ? styles.tabBadgeTextActive
+                        : styles.tabBadgeTextInactive,
+                    ]}
+                  >
+                    {prestamosActivos.length}
+                  </Text>
+                </View>
+                {tabActiva === "activos" && <View style={styles.tabIndicator} />}
+              </Pressable>
+
+              <Pressable
+                onPress={() => setTabActiva("historial")}
+                style={styles.tabItem}
+              >
+                <Text
+                  style={[
+                    styles.tabLabel,
+                    tabActiva === "historial"
+                      ? styles.tabLabelActive
+                      : styles.tabLabelInactive,
+                  ]}
+                >
+                  Historial
+                </Text>
+                <View
+                  style={[
+                    styles.tabBadge,
+                    tabActiva === "historial"
+                      ? styles.tabBadgeActive
+                      : styles.tabBadgeInactive,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.tabBadgeText,
+                      tabActiva === "historial"
+                        ? styles.tabBadgeTextActive
+                        : styles.tabBadgeTextInactive,
+                    ]}
+                  >
+                    {prestamosHistorial.length}
+                  </Text>
+                </View>
+                {tabActiva === "historial" && (
+                  <View style={styles.tabIndicator} />
+                )}
+              </Pressable>
+            </View>
+          </View>
+
+          <FlatList
+            data={prestamosFiltrados}
+            keyExtractor={(item, index) =>
+              String(item.loanId ?? `${item.isbn}-${index}`)
+            }
+            renderItem={renderPrestamoCard}
+            contentContainerStyle={styles.listContent}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            refreshControl={
+              <RefreshControl
+                refreshing={refrescando}
+                onRefresh={() => cargarPrestamos(true)}
+                colors={["#BD032D"]}
+                tintColor="#BD032D"
+              />
+            }
+            ListEmptyComponent={renderEmpty}
+          />
+        </>
       )}
     </View>
   );
@@ -384,7 +558,7 @@ const styles = StyleSheet.create({
   },
   header: {
     paddingTop: Platform.OS === "android" ? 42 : 56,
-    paddingBottom: 16,
+    paddingBottom: 12,
     paddingHorizontal: 20,
     alignItems: "center",
   },
@@ -400,9 +574,91 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: "#2E151E",
   },
+  controlsWrapper: {
+    paddingHorizontal: 20,
+    marginBottom: 12,
+  },
+  searchBox: {
+    height: 44,
+    borderRadius: 16,
+    backgroundColor: "#FFFFFF",
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    gap: 10,
+    shadowColor: "#6E001B",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    elevation: 2,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    color: "#2E151E",
+    paddingVertical: 0,
+  },
+  tabsRow: {
+    flexDirection: "row",
+    marginTop: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(158, 11, 51, 0.14)",
+  },
+  tabItem: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 11,
+    gap: 7,
+    position: "relative",
+  },
+  tabLabel: {
+    fontSize: 14.5,
+    fontWeight: "700",
+  },
+  tabLabelActive: {
+    color: "#9E0B33",
+  },
+  tabLabelInactive: {
+    color: "#6E5860",
+  },
+  tabBadge: {
+    minWidth: 21,
+    height: 21,
+    borderRadius: 10.5,
+    paddingHorizontal: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  tabBadgeActive: {
+    backgroundColor: "#9E0B33",
+  },
+  tabBadgeInactive: {
+    backgroundColor: "rgba(158, 11, 51, 0.12)",
+  },
+  tabBadgeText: {
+    fontSize: 11.5,
+    fontWeight: "800",
+  },
+  tabBadgeTextActive: {
+    color: "#FFFFFF",
+  },
+  tabBadgeTextInactive: {
+    color: "#9E0B33",
+  },
+  tabIndicator: {
+    position: "absolute",
+    bottom: -1,
+    left: 16,
+    right: 16,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: "#9E0B33",
+  },
   listContent: {
     paddingHorizontal: 20,
-    paddingTop: 4,
+    paddingTop: 2,
     paddingBottom: 120,
   },
   card: {

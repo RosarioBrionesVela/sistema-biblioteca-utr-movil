@@ -1,13 +1,14 @@
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import * as SecureStore from "expo-secure-store";
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Dimensions,
   Image,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -41,13 +42,34 @@ const HEADER_RATIO =
     ? HEADER_ASSET.height / HEADER_ASSET.width
     : 0.75;
 
-const formatearFechaISO = (diasExtra: number) => {
-  const fecha = new Date();
-  fecha.setDate(fecha.getDate() + diasExtra);
+const MESES_ES = [
+  "Enero",
+  "Febrero",
+  "Marzo",
+  "Abril",
+  "Mayo",
+  "Junio",
+  "Julio",
+  "Agosto",
+  "Septiembre",
+  "Octubre",
+  "Noviembre",
+  "Diciembre",
+];
+
+const DIAS_SEMANA = ["Lu", "Ma", "Mi", "Ju", "Vi", "Sá", "Do"];
+
+const formatearDateAISO = (fecha: Date) => {
   const year = fecha.getFullYear();
   const month = String(fecha.getMonth() + 1).padStart(2, "0");
   const day = String(fecha.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+};
+
+const formatearFechaISO = (diasExtra: number) => {
+  const fecha = new Date();
+  fecha.setDate(fecha.getDate() + diasExtra);
+  return formatearDateAISO(fecha);
 };
 
 const normalizarFechaParaApi = (valor: string): string | null => {
@@ -63,12 +85,67 @@ const normalizarFechaParaApi = (valor: string): string | null => {
   return null;
 };
 
+const limpiarIsbn = (isbn?: string) =>
+  (isbn || "").replace(/[^0-9Xx]/g, "").toUpperCase();
+
+const normalizarClaveRuta = (texto: string) =>
+  texto
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, "");
+
+const irAMisPrestamos = (nav: any) => {
+  if (!nav) return;
+  const nombresTabPrestamos = ["prestamos", "misprestamos", "loans"];
+  const esRutaPrestamos = (name: string) =>
+    nombresTabPrestamos.includes(normalizarClaveRuta(name));
+
+  let current: any = nav;
+  while (current) {
+    const state = current.getState?.();
+    const routeNames: string[] = state?.routeNames || [];
+
+    const matchDirecto = routeNames.find(esRutaPrestamos);
+    if (matchDirecto) {
+      if (current !== nav) {
+        nav.popToTop?.();
+      }
+      current.navigate(matchDirecto);
+      return;
+    }
+
+    const routes: any[] = state?.routes || [];
+    for (const r of routes) {
+      const nestedNames: string[] = r?.state?.routeNames || [];
+      const matchAnidado = nestedNames.find(esRutaPrestamos);
+      if (matchAnidado) {
+        current.navigate(r.name, { screen: matchAnidado });
+        return;
+      }
+    }
+
+    current = current.getParent?.();
+  }
+
+  nav.navigate("Principal", { screen: "Préstamos" });
+};
+
 export default function DetailScreen({ route, navigation }: any) {
   const { libro } = route.params;
 
+  const hoy = useMemo(() => new Date(), []);
+  const hoyISO = useMemo(() => formatearDateAISO(hoy), [hoy]);
+
   const [fechaDevolucion, setFechaDevolucion] = useState("");
-  const [mostrarOpcionesFecha, setMostrarOpcionesFecha] = useState(false);
+  const [mostrarCalendario, setMostrarCalendario] = useState(false);
+  const [mesCalendario, setMesCalendario] = useState(() => ({
+    year: hoy.getFullYear(),
+    month: hoy.getMonth(),
+  }));
   const [usuario, setUsuario] = useState<any>(null);
+  const [yaTienePrestamo, setYaTienePrestamo] = useState(false);
   const [cargando, setCargando] = useState(false);
   const [error, setError] = useState("");
   const [bgHeight, setBgHeight] = useState(INITIAL_HEIGHT);
@@ -78,18 +155,96 @@ export default function DetailScreen({ route, navigation }: any) {
   }, [navigation]);
 
   useEffect(() => {
-    const cargarUsuario = async () => {
+    const cargarDatosIniciales = async () => {
       try {
-        const userJson = await SecureStore.getItemAsync("usuario");
-        if (userJson) {
-          setUsuario(JSON.parse(userJson));
+        const [userJson, prestamosResp] = await Promise.all([
+          SecureStore.getItemAsync("usuario"),
+          apiFetch("/api/loans/books?estatus=PRESTADO").catch(() => []),
+        ]);
+
+        const userParsed = userJson ? JSON.parse(userJson) : null;
+        if (userParsed) {
+          setUsuario(userParsed);
+        }
+
+        if (Array.isArray(prestamosResp)) {
+          const isbnLibro = limpiarIsbn(libro?.isbn);
+          const activo = prestamosResp.some((p: any) => {
+            const estatus = (p?.estatus || "").trim().toUpperCase();
+            if (estatus.includes("DEVUELT")) return false;
+            if (userParsed?.id && p?.userId && p.userId !== userParsed.id) {
+              return false;
+            }
+            const isbnPrestamo = limpiarIsbn(p?.isbn);
+            return (
+              p?.bookId === libro?.id ||
+              (isbnLibro !== "" && isbnPrestamo === isbnLibro)
+            );
+          });
+          setYaTienePrestamo(activo);
         }
       } catch {
-        // Ignora error de lectura local
+        // Ignora error local
       }
     };
-    cargarUsuario();
-  }, []);
+    cargarDatosIniciales();
+  }, [libro?.id, libro?.isbn]);
+
+  const semanasCalendario = useMemo(() => {
+    const { year, month } = mesCalendario;
+    const primerDia = new Date(year, month, 1).getDay(); // 0=Dom .. 6=Sáb
+    const offsetLunes = (primerDia + 6) % 7;
+    const diasEnMes = new Date(year, month + 1, 0).getDate();
+
+    const celdas: (number | null)[] = [];
+    for (let i = 0; i < offsetLunes; i++) celdas.push(null);
+    for (let d = 1; d <= diasEnMes; d++) celdas.push(d);
+    while (celdas.length % 7 !== 0) celdas.push(null);
+
+    const filas: (number | null)[][] = [];
+    for (let i = 0; i < celdas.length; i += 7) {
+      filas.push(celdas.slice(i, i + 7));
+    }
+    return filas;
+  }, [mesCalendario]);
+
+  const fechaSeleccionadaISO = normalizarFechaParaApi(fechaDevolucion);
+
+  const abrirCalendario = () => {
+    if (cargando) return;
+    if (fechaSeleccionadaISO) {
+      const [yyyy, mm] = fechaSeleccionadaISO.split("-").map(Number);
+      if (yyyy && mm) {
+        setMesCalendario({ year: yyyy, month: mm - 1 });
+      }
+    } else {
+      setMesCalendario({ year: hoy.getFullYear(), month: hoy.getMonth() });
+    }
+    setMostrarCalendario(true);
+  };
+
+  const cambiarMes = (delta: number) => {
+    setMesCalendario((prev) => {
+      const nueva = new Date(prev.year, prev.month + delta, 1);
+      return { year: nueva.getFullYear(), month: nueva.getMonth() };
+    });
+  };
+
+  const puedeIrMesAnterior =
+    mesCalendario.year > hoy.getFullYear() ||
+    (mesCalendario.year === hoy.getFullYear() &&
+      mesCalendario.month > hoy.getMonth());
+
+  const handleSeleccionarDiaCalendario = (dia: number) => {
+    const mm = String(mesCalendario.month + 1).padStart(2, "0");
+    const dd = String(dia).padStart(2, "0");
+    const fechaISO = `${mesCalendario.year}-${mm}-${dd}`;
+    if (fechaISO < hoyISO) return;
+
+    if (error) setError("");
+    setFechaDevolucion(fechaISO);
+    setMostrarCalendario(false);
+  };
 
   const handleChangeFecha = (texto: string) => {
     if (error) setError("");
@@ -99,11 +254,29 @@ export default function DetailScreen({ route, navigation }: any) {
   const handleSelectDias = (dias: number) => {
     if (error) setError("");
     setFechaDevolucion(formatearFechaISO(dias));
-    setMostrarOpcionesFecha(false);
+  };
+
+  const mostrarAlertPrestamoActivo = () => {
+    Alert.alert(
+      "Préstamo activo",
+      `Ya tienes "${libro?.titulo}" en préstamo activo. Debes devolverlo antes de solicitar otro ejemplar.`,
+      [
+        { text: "Cerrar", style: "cancel" },
+        {
+          text: "Ver mis préstamos",
+          onPress: () => irAMisPrestamos(navigation),
+        },
+      ]
+    );
   };
 
   const handleSubmit = async () => {
     setError("");
+
+    if (yaTienePrestamo) {
+      mostrarAlertPrestamoActivo();
+      return;
+    }
 
     if (!fechaDevolucion.trim()) {
       setError("Selecciona o escribe una fecha de devolución");
@@ -113,6 +286,11 @@ export default function DetailScreen({ route, navigation }: any) {
     const fechaApi = normalizarFechaParaApi(fechaDevolucion);
     if (!fechaApi) {
       setError("Usa formato AAAA-MM-DD o DD/MM/AAAA");
+      return;
+    }
+
+    if (fechaApi < hoyISO) {
+      setError("La fecha de devolución no puede ser anterior a hoy");
       return;
     }
 
@@ -128,21 +306,27 @@ export default function DetailScreen({ route, navigation }: any) {
         }),
       });
 
+      setYaTienePrestamo(true);
+
       Alert.alert(
         "Préstamo confirmado",
         "Tu solicitud de préstamo fue registrada correctamente.",
         [
           {
             text: "Ver mis préstamos",
-            onPress: () =>
-              navigation.navigate("Principal", {
-                screen: "Mis préstamos",
-              }),
+            onPress: () => irAMisPrestamos(navigation),
           },
         ]
       );
     } catch (err: any) {
-      setError(err?.message || "No se pudo registrar la solicitud de préstamo");
+      const msg = err?.message || "No se pudo registrar la solicitud de préstamo";
+      setError(msg);
+      if (
+        err?.status === 409 &&
+        msg.toLowerCase().includes("préstamo")
+      ) {
+        setYaTienePrestamo(true);
+      }
     } finally {
       setCargando(false);
     }
@@ -152,7 +336,10 @@ export default function DetailScreen({ route, navigation }: any) {
   const headerHeight =
     HEADER_RATIO > 1.2
       ? Math.round(bgHeight * 0.36)
-      : Math.max(Math.round(bgHeight * 0.36), Math.round(SCREEN_WIDTH * HEADER_RATIO));
+      : Math.max(
+          Math.round(bgHeight * 0.36),
+          Math.round(SCREEN_WIDTH * HEADER_RATIO)
+        );
 
   return (
     <View
@@ -198,7 +385,7 @@ export default function DetailScreen({ route, navigation }: any) {
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* 2. Imagen de cabecera detrás del libro llegando más abajo */}
+          {/* 2. Imagen de cabecera detrás del libro */}
           <Image
             source={DETALLE_HEADER}
             style={{
@@ -267,6 +454,15 @@ export default function DetailScreen({ route, navigation }: any) {
                 `Ejemplar disponible en la Biblioteca Universitaria UTR. Selecciona la fecha estimada de devolución para confirmar tu préstamo de "${libro?.titulo}".`}
             </Text>
 
+            {yaTienePrestamo && (
+              <View style={styles.ownedBanner}>
+                <Ionicons name="bookmark" size={18} color="#9E0B33" />
+                <Text style={styles.ownedBannerText}>
+                  Ya tienes un préstamo activo de este libro.
+                </Text>
+              </View>
+            )}
+
             {/* Selector de Fecha de devolución estimada */}
             <View style={styles.dateLabelRow}>
               <Ionicons name="calendar-outline" size={18} color="#9E0B33" />
@@ -284,14 +480,15 @@ export default function DetailScreen({ route, navigation }: any) {
                 value={fechaDevolucion}
                 onChangeText={handleChangeFecha}
                 keyboardType="numbers-and-punctuation"
-                editable={!cargando}
+                editable={!cargando && !yaTienePrestamo}
               />
               <Pressable
-                onPress={() => setMostrarOpcionesFecha((prev) => !prev)}
+                onPress={abrirCalendario}
                 hitSlop={10}
-                disabled={cargando}
+                disabled={cargando || yaTienePrestamo}
+                style={styles.calendarIconButton}
               >
-                <Ionicons name="calendar-outline" size={21} color="#5D4950" />
+                <Ionicons name="calendar-outline" size={22} color="#9E0B33" />
               </Pressable>
             </View>
 
@@ -307,7 +504,7 @@ export default function DetailScreen({ route, navigation }: any) {
                   <Pressable
                     key={op.dias}
                     onPress={() => handleSelectDias(op.dias)}
-                    disabled={cargando}
+                    disabled={cargando || yaTienePrestamo}
                     style={[
                       styles.quickDateChip,
                       activo && styles.quickDateChipActive,
@@ -326,12 +523,6 @@ export default function DetailScreen({ route, navigation }: any) {
               })}
             </View>
 
-            {mostrarOpcionesFecha && (
-              <Text style={styles.dateHint}>
-                Formato aceptado: 2026-11-30 o 30/11/2026
-              </Text>
-            )}
-
             {error !== "" && (
               <View style={styles.errorBox}>
                 <Ionicons
@@ -344,12 +535,18 @@ export default function DetailScreen({ route, navigation }: any) {
             )}
 
             <Pressable
-              onPress={handleSubmit}
-              disabled={cargando || !disponible}
+              onPress={
+                yaTienePrestamo ? () => irAMisPrestamos(navigation) : handleSubmit
+              }
+              disabled={cargando || (!disponible && !yaTienePrestamo)}
               style={({ pressed }) => [
                 styles.buttonShadow,
-                pressed && !cargando && disponible && styles.pressed,
-                (cargando || !disponible) && styles.buttonDisabled,
+                pressed &&
+                  !cargando &&
+                  (disponible || yaTienePrestamo) &&
+                  styles.pressed,
+                (cargando || (!disponible && !yaTienePrestamo)) &&
+                  styles.buttonDisabled,
               ]}
             >
               <LinearGradient
@@ -367,7 +564,9 @@ export default function DetailScreen({ route, navigation }: any) {
                   </View>
                 ) : (
                   <Text style={styles.confirmButtonText}>
-                    {disponible
+                    {yaTienePrestamo
+                      ? "Ver mis préstamos"
+                      : disponible
                       ? "Confirmar Préstamo"
                       : "Sin ejemplares disponibles"}
                   </Text>
@@ -385,6 +584,107 @@ export default function DetailScreen({ route, navigation }: any) {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* Modal de Calendario para elegir la fecha */}
+      <Modal
+        visible={mostrarCalendario}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setMostrarCalendario(false)}
+      >
+        <Pressable
+          style={styles.modalOverlay}
+          onPress={() => setMostrarCalendario(false)}
+        >
+          <Pressable style={styles.calendarCard} onPress={() => {}}>
+            <View style={styles.calendarHeader}>
+              <Pressable
+                onPress={() => cambiarMes(-1)}
+                disabled={!puedeIrMesAnterior}
+                style={[
+                  styles.calendarNavBtn,
+                  !puedeIrMesAnterior && styles.calendarNavBtnDisabled,
+                ]}
+              >
+                <Ionicons
+                  name="chevron-back"
+                  size={20}
+                  color={puedeIrMesAnterior ? "#9E0B33" : "#C9B8BE"}
+                />
+              </Pressable>
+
+              <Text style={styles.calendarMonthTitle}>
+                {MESES_ES[mesCalendario.month]} {mesCalendario.year}
+              </Text>
+
+              <Pressable
+                onPress={() => cambiarMes(1)}
+                style={styles.calendarNavBtn}
+              >
+                <Ionicons name="chevron-forward" size={20} color="#9E0B33" />
+              </Pressable>
+            </View>
+
+            <View style={styles.calendarWeekHeader}>
+              {DIAS_SEMANA.map((d) => (
+                <Text key={d} style={styles.calendarWeekDay}>
+                  {d}
+                </Text>
+              ))}
+            </View>
+
+            {semanasCalendario.map((semana, idxSemana) => (
+              <View key={idxSemana} style={styles.calendarWeekRow}>
+                {semana.map((dia, idxDia) => {
+                  if (!dia) {
+                    return (
+                      <View key={`empty-${idxDia}`} style={styles.calendarDayCell} />
+                    );
+                  }
+
+                  const mm = String(mesCalendario.month + 1).padStart(2, "0");
+                  const dd = String(dia).padStart(2, "0");
+                  const fechaCellISO = `${mesCalendario.year}-${mm}-${dd}`;
+                  const esPasado = fechaCellISO < hoyISO;
+                  const esHoy = fechaCellISO === hoyISO;
+                  const esSeleccionado = fechaCellISO === fechaSeleccionadaISO;
+
+                  return (
+                    <Pressable
+                      key={fechaCellISO}
+                      disabled={esPasado}
+                      onPress={() => handleSeleccionarDiaCalendario(dia)}
+                      style={[
+                        styles.calendarDayCell,
+                        esHoy && !esSeleccionado && styles.calendarDayToday,
+                        esSeleccionado && styles.calendarDaySelected,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.calendarDayText,
+                          esPasado && styles.calendarDayTextDisabled,
+                          esHoy && !esSeleccionado && styles.calendarDayTodayText,
+                          esSeleccionado && styles.calendarDayTextSelected,
+                        ]}
+                      >
+                        {dia}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ))}
+
+            <Pressable
+              onPress={() => setMostrarCalendario(false)}
+              style={styles.calendarCloseBtn}
+            >
+              <Text style={styles.calendarCloseText}>Cerrar</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -525,6 +825,24 @@ const styles = StyleSheet.create({
     color: "#3F2A31",
     marginBottom: 18,
   },
+  ownedBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#E9B3C4",
+    borderRadius: 14,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    marginBottom: 14,
+    gap: 8,
+  },
+  ownedBannerText: {
+    flex: 1,
+    fontSize: 13.5,
+    fontWeight: "700",
+    color: "#9E0B33",
+  },
   dateLabelRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -560,6 +878,11 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: "#2E151E",
   },
+  calendarIconButton: {
+    paddingLeft: 8,
+    justifyContent: "center",
+    alignItems: "center",
+  },
   quickDatesRow: {
     flexDirection: "row",
     gap: 8,
@@ -585,12 +908,6 @@ const styles = StyleSheet.create({
   },
   quickDateTextActive: {
     color: "#FFFFFF",
-  },
-  dateHint: {
-    fontSize: 12,
-    color: "#7E6B72",
-    marginBottom: 6,
-    marginLeft: 4,
   },
   errorBox: {
     width: "100%",
@@ -646,6 +963,105 @@ const styles = StyleSheet.create({
   },
   cancelText: {
     fontSize: 15,
+    fontWeight: "700",
+    color: "#9E0B33",
+  },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(38, 12, 22, 0.45)",
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 24,
+  },
+  calendarCard: {
+    width: "100%",
+    maxWidth: 360,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 24,
+    padding: 18,
+    shadowColor: "#4A0014",
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.22,
+    shadowRadius: 16,
+    elevation: 10,
+  },
+  calendarHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 14,
+  },
+  calendarNavBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "#FCEAF0",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  calendarNavBtnDisabled: {
+    backgroundColor: "#F6EFF2",
+  },
+  calendarMonthTitle: {
+    fontSize: 16.5,
+    fontWeight: "800",
+    color: "#2E151E",
+  },
+  calendarWeekHeader: {
+    flexDirection: "row",
+    marginBottom: 8,
+  },
+  calendarWeekDay: {
+    flex: 1,
+    textAlign: "center",
+    fontSize: 12.5,
+    fontWeight: "700",
+    color: "#8B6C76",
+  },
+  calendarWeekRow: {
+    flexDirection: "row",
+    marginBottom: 4,
+  },
+  calendarDayCell: {
+    flex: 1,
+    height: 38,
+    borderRadius: 19,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  calendarDayToday: {
+    borderWidth: 1.5,
+    borderColor: "#E09AB0",
+  },
+  calendarDaySelected: {
+    backgroundColor: "#BD032D",
+  },
+  calendarDayText: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: "#2E151E",
+  },
+  calendarDayTextDisabled: {
+    color: "#CFC0C6",
+  },
+  calendarDayTodayText: {
+    color: "#9E0B33",
+    fontWeight: "800",
+  },
+  calendarDayTextSelected: {
+    color: "#FFFFFF",
+    fontWeight: "800",
+  },
+  calendarCloseBtn: {
+    marginTop: 12,
+    alignSelf: "center",
+    paddingVertical: 8,
+    paddingHorizontal: 22,
+    borderRadius: 16,
+    backgroundColor: "#FCEAF0",
+  },
+  calendarCloseText: {
+    fontSize: 13.5,
     fontWeight: "700",
     color: "#9E0B33",
   },

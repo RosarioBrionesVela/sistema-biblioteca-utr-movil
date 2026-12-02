@@ -1,9 +1,10 @@
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import * as SecureStore from "expo-secure-store";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Dimensions,
   FlatList,
   Image,
@@ -56,6 +57,14 @@ type Libro = {
   portada?: string;
 };
 
+type PrestamoActivo = {
+  loanId: number;
+  bookId: number;
+  isbn?: string;
+  userId?: number;
+  estatus?: string;
+};
+
 type CategoriaItem = {
   key: string;
   label: string;
@@ -80,6 +89,30 @@ const forzarHttps = (url?: string) =>
 
 const limpiarIsbn = (isbn?: string) =>
   (isbn || "").replace(/[^0-9Xx]/g, "").toUpperCase();
+
+const irAMisPrestamos = (nav: any) => {
+  if (!nav) return;
+  const nombresPosibles = ["prestamos", "misprestamos", "loans"];
+
+  let current: any = nav;
+  while (current) {
+    const state = current.getState?.();
+    const routeNames: string[] = state?.routeNames || [];
+    const match = routeNames.find((name) =>
+      nombresPosibles.includes(normalizarTexto(name).replace(/\s+/g, ""))
+    );
+    if (match) {
+      if (current !== nav) {
+        nav.popToTop?.();
+      }
+      current.navigate(match);
+      return;
+    }
+    current = current.getParent?.();
+  }
+
+  nav.navigate("Préstamos");
+};
 
 // Caché en memoria para no re-consultar portadas al hacer scroll
 const portadaCache = new Map<string, string | null>();
@@ -368,6 +401,7 @@ function PortadaLibro({
 
 export default function CatalogScreen({ navigation }: any) {
   const [libros, setLibros] = useState<Libro[]>([]);
+  const [prestamosActivos, setPrestamosActivos] = useState<PrestamoActivo[]>([]);
   const [usuario, setUsuario] = useState<any>(null);
   const [busqueda, setBusqueda] = useState("");
   const [categoriaSeleccionada, setCategoriaSeleccionada] = useState("Todas");
@@ -380,7 +414,7 @@ export default function CatalogScreen({ navigation }: any) {
   const [error, setError] = useState("");
   const [bgHeight, setBgHeight] = useState(INITIAL_HEIGHT);
 
-  const cargarUsuario = async () => {
+  const cargarUsuario = useCallback(async () => {
     try {
       const userJson = await SecureStore.getItemAsync("usuario");
       if (userJson) {
@@ -389,31 +423,76 @@ export default function CatalogScreen({ navigation }: any) {
     } catch {
       // Ignora error de lectura local
     }
-  };
+  }, []);
 
-  const cargarLibros = async (esRefresh = false) => {
+  const cargarPrestamosActivos = useCallback(async () => {
     try {
-      setError("");
-      if (esRefresh) {
-        setRefrescando(true);
-      } else {
-        setCargando(true);
-      }
-
-      const respuesta = await apiFetch("/api/books");
-      setLibros(Array.isArray(respuesta) ? respuesta : []);
-    } catch (err: any) {
-      setError(err?.message || "Error al cargar el catálogo de libros");
-    } finally {
-      setCargando(false);
-      setRefrescando(false);
+      const respuesta = await apiFetch("/api/loans/books?estatus=PRESTADO");
+      setPrestamosActivos(Array.isArray(respuesta) ? respuesta : []);
+    } catch {
+      // No bloquea el catálogo si falla la consulta de préstamos
     }
-  };
+  }, []);
+
+  const cargarLibros = useCallback(
+    async (esRefresh = false) => {
+      try {
+        setError("");
+        if (esRefresh) {
+          setRefrescando(true);
+        } else {
+          setCargando(true);
+        }
+
+        const [respuesta] = await Promise.all([
+          apiFetch("/api/books"),
+          cargarPrestamosActivos(),
+        ]);
+        setLibros(Array.isArray(respuesta) ? respuesta : []);
+      } catch (err: any) {
+        setError(err?.message || "Error al cargar el catálogo de libros");
+      } finally {
+        setCargando(false);
+        setRefrescando(false);
+      }
+    },
+    [cargarPrestamosActivos]
+  );
 
   useEffect(() => {
     cargarUsuario();
     cargarLibros();
-  }, []);
+  }, [cargarUsuario, cargarLibros]);
+
+  useEffect(() => {
+    if (!navigation?.addListener) return;
+    const unsubscribe = navigation.addListener("focus", () => {
+      cargarPrestamosActivos();
+    });
+    return unsubscribe;
+  }, [navigation, cargarPrestamosActivos]);
+
+  const librosPrestadosSet = useMemo(() => {
+    const ids = new Set<number>();
+    const isbns = new Set<string>();
+
+    for (const p of prestamosActivos) {
+      const estatus = (p.estatus || "").trim().toUpperCase();
+      if (estatus.includes("DEVUELT")) continue;
+      if (usuario?.id && p.userId && p.userId !== usuario.id) continue;
+
+      if (typeof p.bookId === "number") ids.add(p.bookId);
+      const isbnLimpio = limpiarIsbn(p.isbn);
+      if (isbnLimpio) isbns.add(isbnLimpio);
+    }
+
+    return { ids, isbns };
+  }, [prestamosActivos, usuario?.id]);
+
+  const yaTienePrestamo = (libro: Libro) =>
+    librosPrestadosSet.ids.has(libro.id) ||
+    (limpiarIsbn(libro.isbn) !== "" &&
+      librosPrestadosSet.isbns.has(limpiarIsbn(libro.isbn)));
 
   const handleChangeBusqueda = (texto: string) => {
     setBusqueda(texto);
@@ -428,6 +507,21 @@ export default function CatalogScreen({ navigation }: any) {
   };
 
   const handleSelectLibro = (libro: Libro) => {
+    if (yaTienePrestamo(libro)) {
+      Alert.alert(
+        "Préstamo activo",
+        `Ya tienes "${libro.titulo}" en préstamo activo. Debes devolverlo antes de solicitar otro ejemplar.`,
+        [
+          { text: "Cerrar", style: "cancel" },
+          {
+            text: "Ver mis préstamos",
+            onPress: () => irAMisPrestamos(navigation),
+          },
+        ]
+      );
+      return;
+    }
+
     navigation.navigate("Detalle", {
       libro: {
         ...libro,
@@ -688,6 +782,8 @@ export default function CatalogScreen({ navigation }: any) {
 
   const renderLibroCard = (item: Libro) => {
     const disponible = item.stockDisponible > 0;
+    const yaLoTiene = yaTienePrestamo(item);
+    const puedePress = disponible || yaLoTiene;
 
     return (
       <Pressable
@@ -721,43 +817,63 @@ export default function CatalogScreen({ navigation }: any) {
               </Text>
             </View>
 
-            <View
-              style={[
-                styles.stockBadge,
-                disponible ? styles.stockAvailable : styles.stockEmpty,
-              ]}
-            >
+            <View style={styles.badgesRow}>
               <View
                 style={[
-                  styles.stockDot,
-                  { backgroundColor: disponible ? "#1B873F" : "#B00020" },
-                ]}
-              />
-              <Text
-                style={[
-                  styles.stockText,
-                  { color: disponible ? "#1B7A3D" : "#B00020" },
+                  styles.stockBadge,
+                  disponible ? styles.stockAvailable : styles.stockEmpty,
                 ]}
               >
-                {disponible
-                  ? `Disponible (${item.stockDisponible})`
-                  : "Agotado (0)"}
-              </Text>
+                <View
+                  style={[
+                    styles.stockDot,
+                    { backgroundColor: disponible ? "#1B873F" : "#B00020" },
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.stockText,
+                    { color: disponible ? "#1B7A3D" : "#B00020" },
+                  ]}
+                >
+                  {disponible
+                    ? `Disponible (${item.stockDisponible})`
+                    : "Agotado (0)"}
+                </Text>
+              </View>
+
+              {yaLoTiene && (
+                <View style={styles.activeLoanTag}>
+                  <Ionicons name="bookmark" size={12} color="#9E0B33" />
+                  <Text style={styles.activeLoanTagText}>En tu préstamo</Text>
+                </View>
+              )}
             </View>
           </View>
         </View>
 
         <Pressable
           onPress={() => handleSelectLibro(item)}
-          disabled={!disponible}
+          disabled={!puedePress}
           style={({ pressed }) => [
             styles.loanButton,
-            !disponible && styles.loanButtonDisabled,
-            pressed && disponible && styles.buttonPressed,
+            yaLoTiene
+              ? styles.loanButtonOwned
+              : !disponible && styles.loanButtonDisabled,
+            pressed && puedePress && styles.buttonPressed,
           ]}
         >
-          <Text style={styles.loanButtonText}>
-            {disponible ? "Solicitar Préstamo" : "Sin ejemplares disponibles"}
+          <Text
+            style={[
+              styles.loanButtonText,
+              yaLoTiene && styles.loanButtonOwnedText,
+            ]}
+          >
+            {yaLoTiene
+              ? "Ya tienes este libro"
+              : disponible
+              ? "Solicitar Préstamo"
+              : "Sin ejemplares disponibles"}
           </Text>
         </Pressable>
       </Pressable>
@@ -1171,6 +1287,12 @@ const styles = StyleSheet.create({
     color: "#8E7A80",
     fontWeight: "600",
   },
+  badgesRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
   stockBadge: {
     alignSelf: "flex-start",
     flexDirection: "row",
@@ -1195,6 +1317,20 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: "700",
   },
+  activeLoanTag: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#FCEAF0",
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 12,
+    gap: 4,
+  },
+  activeLoanTagText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#9E0B33",
+  },
   loanButton: {
     marginTop: 12,
     height: 42,
@@ -1206,10 +1342,18 @@ const styles = StyleSheet.create({
   loanButtonDisabled: {
     backgroundColor: "#CBB8BF",
   },
+  loanButtonOwned: {
+    backgroundColor: "#FCEAF0",
+    borderWidth: 1.5,
+    borderColor: "#9E0B33",
+  },
   loanButtonText: {
     color: "#FFFFFF",
     fontSize: 14.5,
     fontWeight: "700",
+  },
+  loanButtonOwnedText: {
+    color: "#9E0B33",
   },
   buttonPressed: {
     opacity: 0.88,
